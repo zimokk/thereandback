@@ -106,11 +106,16 @@ GROUND_MEAN_ROW = 0.40
 # differing only in the shape of an identically-sized wobble.
 GROUND_RELIEF = 0.09
 
-# How many columns wide the ground profile's circular smoothing pass is
-# (see `_smooth_circular`, used only for the `ground` layer). Small next
-# to `TILE_WIDTH` — it only needs to erase single-column noise spikes, not
-# the broader hill shape.
-GROUND_SMOOTHING_WINDOW = 9
+# The ground's top edge is the line the traveler walks on (and the gold
+# stroke drawn over it), so it is shaped separately from the decorative
+# layers: never more than `GROUND_MAX_RISES_PER_SCREEN` rises per screen,
+# then smoothed by a window this many columns wide. The biome's own
+# roughness/peaks only change how *high* those rises are — reported
+# directly (CLAUDE.md §14, 2026-12-28) that reusing the decorative
+# layers' profile here, with only a 9-column smoothing pass, drew the
+# walking line as a saw of narrow spikes ~100 px apart on a phone.
+GROUND_MAX_RISES_PER_SCREEN = 3
+GROUND_SMOOTHING_WINDOW = 121
 
 # A scattered object's own bottom edge, wherever it re-samples `tops` at a
 # different x than the single point `_scatter_on_ridge` already placed it
@@ -258,6 +263,28 @@ def _smooth_circular(values: list[float], *, window: int) -> list[float]:
         sum(values[(i + k) % n] for k in range(-half, half + 1)) / (2 * half + 1)
         for i in range(n)
     ]
+
+
+def _ground_profile(seed: int) -> list[float]:
+    """The walking line's own shape: a few broad, uneven rises per screen.
+
+    `_seamless_profile`'s maximum frequency is `peaks * 5` cycles per tile,
+    so `peaks = GROUND_MAX_RISES_PER_SCREEN` with `SCREENS_PER_TILE = 5`
+    caps it at that many cycles per screen. Its random frequencies and
+    domain warp still keep the rises from repeating at an even spacing;
+    the wide circular pass (periodic, so the tile still repeats cleanly)
+    rounds off what corners are left. Renormalised afterwards, so smoothing
+    does not quietly flatten the relief the biome asked for.
+    """
+    profile = _seamless_profile(
+        TILE_WIDTH,
+        seed=seed,
+        peaks=GROUND_MAX_RISES_PER_SCREEN,
+        roughness=0.05,
+    )
+    profile = _smooth_circular(profile, window=GROUND_SMOOTHING_WINDOW)
+    peak = max(abs(v) for v in profile) or 1.0
+    return [v / peak for v in profile]
 
 
 def _mid_smoothing_window(roughness: float, profile_peaks: float) -> int:
@@ -994,6 +1021,86 @@ def _draw_lotus(
         )
 
 
+# Silhouettes from Kenney's "Background Elements Remastered" pack (CC0 —
+# `tools/art_sources/kenney-background-elements/License.txt`), committed
+# next to this script so regenerating never needs the network. Only the
+# shapes that fit the setting are kept (vegetation, a dead tree, small
+# towers); the pack's cartoon houses, pyramids and cacti are left out.
+# Each is reduced to its alpha — a hard silhouette in the layer's own flat
+# colour (§9), never the pack's own green/orange fills.
+KENNEY_DIR = Path(__file__).resolve().parent / "art_sources" / "kenney-background-elements"
+_KENNEY_MASKS: dict[str, Image.Image] = {}
+
+
+def _kenney_mask(name: str) -> Image.Image:
+    mask = _KENNEY_MASKS.get(name)
+    if mask is None:
+        alpha = Image.open(KENNEY_DIR / f"{name}.png").convert("RGBA").getchannel("A")
+        mask = alpha.point(lambda v: 255 if v >= 128 else 0)
+        _KENNEY_MASKS[name] = mask
+    return mask
+
+
+class KenneyProp:
+    """One recipe-able prop drawn from a family of Kenney silhouettes.
+
+    `names` are interchangeable variants (one picked per instance), so a
+    row of trees is not one stamp repeated; `height` is the prop's height
+    as a multiple of the layer scale, jittered per instance, and each
+    instance is also mirrored at random. The prop's base is planted at the
+    *lowest* ridge point under its whole footprint (plus `TERRAIN_OVERLAP`)
+    so a wide bush on a slope never floats over the downhill side — the
+    uphill side simply sinks into the hill, which is the same flat colour.
+    """
+
+    def __init__(self, label: str, names: tuple[str, ...], height: float):
+        self.label = label
+        self.names = names
+        self.height = height
+
+    def __repr__(self) -> str:
+        return f"KenneyProp({self.label})"
+
+    def half_extent(self, scale: float) -> float:
+        widest = max(
+            _kenney_mask(n).width / _kenney_mask(n).height for n in self.names
+        )
+        return scale * self.height * 1.25 * widest / 2 + 2
+
+    def paste(self, image, tops, x, base_y, color, obj_seed, scale) -> None:
+        r = random.Random(obj_seed)
+        mask = _kenney_mask(r.choice(self.names))
+        target_h = max(4, round(scale * self.height * r.uniform(0.75, 1.25)))
+        target_w = max(2, round(mask.width * target_h / mask.height))
+        mask = mask.resize((target_w, target_h), Image.NEAREST)
+        if r.random() < 0.5:
+            mask = mask.transpose(Image.FLIP_LEFT_RIGHT)
+        left = round(x - target_w / 2)
+        lowest = max(
+            tops[int(round(c)) % len(tops)] for c in range(left, left + target_w)
+        )
+        bottom = lowest + TERRAIN_OVERLAP
+        solid = Image.new("RGBA", mask.size, (*color, 255))
+        image.paste(solid, (left, round(bottom - target_h)), mask)
+
+
+KENNEY_GRASS = KenneyProp(
+    "grass", ("bush2", "bush3", "bush4", "bushAlt2", "bushAlt3", "bushAlt4"), 0.16
+)
+KENNEY_SHRUB = KenneyProp("shrub", ("bush1", "bushAlt1"), 0.14)
+KENNEY_BROADLEAF = KenneyProp("broadleaf", ("tree", "treeOrange"), 0.55)
+KENNEY_POPLAR = KenneyProp("poplar", ("treeLong",), 0.6)
+KENNEY_PINE = KenneyProp("pine", ("treePine", "treePineOrange"), 0.6)
+KENNEY_SAPLING = KenneyProp(
+    "sapling",
+    ("treeSmall_green1", "treeSmall_greenAlt1", "treeSmall_green3", "treeSmall_greenAlt3"),
+    0.22,
+)
+KENNEY_PALM = KenneyProp("palm", ("treePalm",), 0.55)
+KENNEY_DEAD_TREE = KenneyProp("dead tree", ("treeDead",), 0.55)
+KENNEY_TOWER = KenneyProp("tower", ("towerSmall", "towerSmallAlt"), 0.45)
+
+
 # How far a prop's own footprint can reach from its scatter point, as a
 # multiple of the `scale` value passed *to that prop function* — used to
 # size `_scatter_on_ridge`'s `half_extent` (how close to a tile edge an
@@ -1022,93 +1129,93 @@ _PROP_HALF_EXTENT_MULT = {
 COMPOSED_BIOME_PROPS: dict[str, dict[str, list[tuple]]] = {
     # The Odyssey: Troy to Ithaca
     "dreaming_dunes": {  # the Lotus-Eaters' shore
-        "mid": [(_draw_lotus, 1.0, 1.4)],
-        "front": [(_draw_lotus, 2.2, 1.0)],
+        "mid": [(_draw_lotus, 1.0, 1.4), (KENNEY_PALM, 0.35, 1.0)],
+        "front": [(_draw_lotus, 2.2, 1.0), (KENNEY_GRASS, 1.2, 1.0), (KENNEY_PALM, 0.2, 1.0)],
     },
     "volcanic_crag": {  # the island of the Cyclopes
-        "mid": [(_draw_boulder, 1.1, 1.3)],
-        "front": [(_draw_boulder, 0.7, 1.0)],
+        "mid": [(_draw_boulder, 1.1, 1.3), (KENNEY_DEAD_TREE, 0.2, 1.0)],
+        "front": [(_draw_boulder, 0.7, 1.0), (KENNEY_GRASS, 0.6, 0.9)],
     },
     "floating_isle": {  # Aeolia — Aeolus's own wall
-        "mid": [(_draw_wall_fragment, 0.4, 0.9)],
-        "front": [(_draw_boulder, 0.4, 0.8)],
+        "mid": [(_draw_wall_fragment, 0.4, 0.9), (KENNEY_POPLAR, 0.4, 0.9)],
+        "front": [(_draw_boulder, 0.4, 0.8), (KENNEY_GRASS, 0.9, 1.0)],
     },
     "giant_fjord": {  # the Laestrygonian fjord
-        "mid": [(_draw_boulder, 0.9, 1.4)],
-        "front": [(_draw_boulder, 0.5, 1.0)],
+        "mid": [(_draw_boulder, 0.9, 1.4), (KENNEY_PINE, 0.6, 0.9)],
+        "front": [(_draw_boulder, 0.5, 1.0), (KENNEY_PINE, 0.4, 1.0)],
     },
     "enchanted_forest": {  # Aeaea, Circe's isle
-        "mid": [(_draw_cypress, 0.7, 1.0), (_draw_olive, 0.6, 1.0)],
-        "front": [(_draw_olive, 1.5, 1.0), (_draw_cypress, 0.6, 0.9)],
+        "mid": [(_draw_cypress, 0.5, 1.0), (KENNEY_BROADLEAF, 1.0, 1.0), (KENNEY_POPLAR, 0.6, 1.0)],
+        "front": [(_draw_olive, 0.9, 1.0), (KENNEY_BROADLEAF, 0.6, 0.7), (KENNEY_SHRUB, 1.0, 1.0)],
     },
     "underworld": {  # the shore of the dead
-        "mid": [(_draw_wall_fragment, 0.4, 0.9), (_draw_broken_column, 0.7, 1.0)],
-        "front": [(_draw_broken_column, 0.4, 1.0)],
+        "mid": [(_draw_wall_fragment, 0.4, 0.9), (_draw_broken_column, 0.6, 1.0), (KENNEY_DEAD_TREE, 0.5, 1.0)],
+        "front": [(_draw_broken_column, 0.4, 1.0), (KENNEY_DEAD_TREE, 0.3, 1.0)],
     },
     "siren_reef": {  # the Sirens' rock
         "mid": [(_draw_boulder, 1.0, 1.1)],
-        "front": [(_draw_boulder, 0.6, 0.9)],
+        "front": [(_draw_boulder, 0.6, 0.9), (KENNEY_GRASS, 0.5, 0.8)],
     },
     "narrow_strait": {  # Scylla and Charybdis
-        "mid": [(_draw_boulder, 1.0, 1.4)],
+        "mid": [(_draw_boulder, 1.0, 1.4), (KENNEY_DEAD_TREE, 0.15, 0.9)],
         "front": [(_draw_boulder, 0.5, 1.0)],
     },
     "sacred_pasture": {  # Thrinacia, pastures of the Sun
-        "mid": [(_draw_reeds, 0.9, 1.0)],
-        "front": [(_draw_reeds, 2.0, 1.0), (_draw_olive, 0.15, 0.8)],
+        "mid": [(_draw_reeds, 0.6, 1.0), (KENNEY_BROADLEAF, 0.25, 0.8)],
+        "front": [(KENNEY_GRASS, 2.0, 1.0), (_draw_reeds, 0.8, 1.0), (_draw_olive, 0.15, 0.8)],
     },
     "open_sea": {  # adrift alone
         "mid": [],
         "front": [(_draw_flotsam, 0.3, 0.8)],
     },
-    "grotto_isle": {  # Ogygia, Calypso's isle
-        "mid": [(_draw_boulder, 0.6, 1.0), (_draw_olive, 0.3, 0.9)],
-        "front": [(_draw_olive, 0.6, 0.9), (_draw_boulder, 0.3, 0.8)],
+    "grotto_isle": {  # Ogygia, Calypso's isle — its cypresses and poplars
+        "mid": [(_draw_boulder, 0.5, 1.0), (KENNEY_POPLAR, 0.7, 1.0), (_draw_cypress, 0.3, 0.9)],
+        "front": [(_draw_olive, 0.5, 0.9), (KENNEY_SHRUB, 0.8, 1.0), (_draw_boulder, 0.3, 0.8)],
     },
-    "garden_harbor": {  # Scheria, land of the Phaeacians
-        "mid": [(_draw_olive, 1.0, 1.0)],
-        "front": [(_draw_olive, 1.8, 1.0)],
+    "garden_harbor": {  # Scheria, land of the Phaeacians — Alcinous' orchard
+        "mid": [(_draw_olive, 0.7, 1.0), (KENNEY_BROADLEAF, 0.6, 0.9), (KENNEY_PALM, 0.2, 0.9)],
+        "front": [(_draw_olive, 1.0, 1.0), (KENNEY_SHRUB, 1.0, 1.0), (KENNEY_GRASS, 0.8, 1.0)],
     },
     "moonlit_sea": {  # the night passage home
         "mid": [],
         "front": [(_draw_flotsam, 0.2, 0.7)],
     },
     "homeland_coast": {  # Ithaca, the homecoming
-        "mid": [(_draw_olive, 0.5, 0.9), (_draw_reeds, 0.5, 0.9)],
-        "front": [(_draw_reeds, 1.4, 1.0), (_draw_olive, 0.3, 0.9)],
+        "mid": [(_draw_olive, 0.5, 0.9), (KENNEY_POPLAR, 0.4, 0.9), (_draw_reeds, 0.3, 0.9)],
+        "front": [(KENNEY_GRASS, 1.4, 1.0), (_draw_olive, 0.3, 0.9), (KENNEY_SHRUB, 0.5, 1.0)],
     },
     # The Road to the Skyfire
     "tower_cliffs": {
-        "mid": [(_draw_boulder, 0.8, 1.2)],
-        "front": [(_draw_boulder, 0.5, 1.0)],
+        "mid": [(_draw_boulder, 0.8, 1.2), (KENNEY_TOWER, 0.15, 1.0)],
+        "front": [(_draw_boulder, 0.5, 1.0), (KENNEY_GRASS, 0.6, 0.9)],
     },
     "pine_forest": {
-        "mid": [(_draw_cypress, 1.1, 1.0)],
-        "front": [(_draw_cypress, 1.8, 1.0)],
+        "mid": [(KENNEY_PINE, 1.6, 1.0), (_draw_cypress, 0.4, 1.0)],
+        "front": [(KENNEY_PINE, 1.2, 1.0), (KENNEY_SAPLING, 1.2, 1.0), (KENNEY_GRASS, 0.8, 1.0)],
     },
     "river_valley": {
-        "mid": [(_draw_reeds, 0.7, 1.0), (_draw_olive, 0.2, 0.9)],
-        "front": [(_draw_reeds, 1.5, 1.0)],
+        "mid": [(_draw_reeds, 0.5, 1.0), (KENNEY_BROADLEAF, 0.4, 0.9), (KENNEY_POPLAR, 0.3, 0.9)],
+        "front": [(_draw_reeds, 1.0, 1.0), (KENNEY_GRASS, 1.0, 1.0)],
     },
     "marsh_ruins": {
-        "mid": [(_draw_wall_fragment, 0.4, 0.9), (_draw_broken_column, 0.4, 0.9)],
-        "front": [(_draw_reeds, 1.1, 0.9)],
+        "mid": [(_draw_wall_fragment, 0.4, 0.9), (_draw_broken_column, 0.4, 0.9), (KENNEY_DEAD_TREE, 0.3, 0.9)],
+        "front": [(_draw_reeds, 1.1, 0.9), (KENNEY_GRASS, 0.6, 0.9)],
     },
     "mountain_pass": {
-        "mid": [(_draw_boulder, 1.0, 1.3)],
-        "front": [(_draw_boulder, 0.6, 1.0)],
+        "mid": [(_draw_boulder, 1.0, 1.3), (KENNEY_PINE, 0.4, 0.9)],
+        "front": [(_draw_boulder, 0.6, 1.0), (KENNEY_SAPLING, 0.6, 1.0)],
     },
     "rocky_coast": {
-        "mid": [(_draw_boulder, 0.7, 1.0)],
-        "front": [(_draw_flotsam, 0.5, 0.9)],
+        "mid": [(_draw_boulder, 0.7, 1.0), (KENNEY_PINE, 0.25, 0.9)],
+        "front": [(_draw_flotsam, 0.5, 0.9), (KENNEY_GRASS, 0.6, 0.9)],
     },
     "open_fields": {
-        "mid": [(_draw_reeds, 0.5, 0.9)],
-        "front": [(_draw_reeds, 1.2, 0.9)],
+        "mid": [(_draw_reeds, 0.4, 0.9), (KENNEY_BROADLEAF, 0.2, 0.8), (KENNEY_SAPLING, 0.5, 1.0)],
+        "front": [(KENNEY_GRASS, 1.8, 1.0), (_draw_reeds, 0.5, 0.9)],
     },
     "night_meadow": {
-        "mid": [(_draw_reeds, 0.6, 0.9)],
-        "front": [(_draw_reeds, 1.3, 0.9)],
+        "mid": [(_draw_reeds, 0.5, 0.9), (KENNEY_BROADLEAF, 0.3, 0.8)],
+        "front": [(KENNEY_GRASS, 1.6, 1.0), (KENNEY_SHRUB, 0.5, 1.0)],
     },
 }
 
@@ -1132,6 +1239,16 @@ def _place_prop(
     per prop per biome.
     """
     prop_scale = biome_scale * scale_mult
+    if isinstance(draw_fn, KenneyProp):
+        _scatter_on_ridge(
+            image, tops, TILE_WIDTH,
+            count=_peaks_per_tile(density), seed=seed,
+            half_extent=draw_fn.half_extent(prop_scale),
+            draw_one=lambda d, x, b, s: draw_fn.paste(
+                image, tops, x, b, color, s, prop_scale
+            ),
+        )
+        return
     half_extent = prop_scale * _PROP_HALF_EXTENT_MULT[draw_fn]
     if draw_fn in (_draw_broken_column, _draw_wall_fragment):
         draw_one = lambda d, x, b, s: draw_fn(d, x, b, color, s, prop_scale, tops, TILE_WIDTH)
@@ -1374,18 +1491,7 @@ def _generic_tile(biome: str, layer: str, seed: int) -> Image.Image:
     color = PALETTES[family][LAYER_NAMES.index(layer)]
 
     if layer == "ground":
-        profile = _seamless_profile(
-            TILE_WIDTH, seed=seed, peaks=_peaks_per_tile(peaks), roughness=roughness
-        )
-        # `_seamless_profile`'s random-frequency components (CLAUDE.md §14,
-        # 2026-09-22) are wanted for the *look* of every layer, but ground's
-        # own top edge is read back column-by-column as the walking line —
-        # left at full frequency it reads as a rugged, characterful ridge
-        # in far/mid/front, but as a jittery, vibrating floor underfoot.
-        # A small circular smoothing pass (periodic — safe for a tile that
-        # has to repeat) files down single- and few-pixel spikes while
-        # leaving the broader, non-repeating shape alone.
-        profile = _smooth_circular(profile, window=GROUND_SMOOTHING_WINDOW)
+        profile = _ground_profile(seed)
         return _silhouette(
             TILE_WIDTH,
             GROUND_HEIGHT,
